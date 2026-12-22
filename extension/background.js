@@ -649,7 +649,9 @@ async function resolveRefToCoordinates(tabId, ref, opts = {}) {
 const MAX_SCREENSHOT_WIDTH = 1280;
 const MAX_SCREENSHOT_HEIGHT = 800;
 
-async function takeScreenshot(tabId) {
+// With `region` ([x0, y0, x1, y1] in viewport CSS pixels) only that part is
+// captured, enlarged to fit MAX_SCREENSHOT_WIDTH x MAX_SCREENSHOT_HEIGHT.
+async function takeScreenshot(tabId, region = null) {
   await ensureAttached(tabId);
 
   // Capture at EXACTLY CSS-pixel dimensions, because the agent reads click
@@ -675,7 +677,14 @@ async function takeScreenshot(tabId) {
   // every scroll (which ends in a screenshot) made the page flash to that
   // shifted frame. Clipping at the visual viewport's page offset makes the
   // override draw exactly what is already on screen.
-  let clip = null;
+  //
+  // The clip is in device-independent pixels, and one CSS pixel is `pageZoom` of
+  // those when the browser zoom is not 100%. Passing CSS pixels at 110% cut the
+  // right and bottom edges off the image. devicePixelRatio already includes the
+  // zoom, so the scale needs no correction.
+  let view = null; // the part of the page to capture, in CSS pixels
+  let dpr = 1;
+  let pageZoom = 1;
   try {
     const vp = await cdp(tabId, "Runtime.evaluate", {
       expression:
@@ -684,11 +693,34 @@ async function takeScreenshot(tabId) {
         " v ? v.pageLeft : scrollX, v ? v.pageTop : scrollY]); })()",
       returnByValue: true
     });
-    const [vw, vh, dpr, px, py] = JSON.parse(vp.result.value);
-    if (vw > 0 && vh > 0) {
-      clip = { x: px || 0, y: py || 0, width: vw, height: vh, scale: 1 / (dpr > 0 ? dpr : 1) };
-    }
+    const [vw, vh, ratio, px, py] = JSON.parse(vp.result.value);
+    pageZoom = await chrome.tabs.getZoom(tabId);
+    if (ratio > 0) dpr = ratio;
+    if (vw > 0 && vh > 0) view = { x: px || 0, y: py || 0, width: vw, height: vh };
   } catch {}
+
+  let zoom = 1;
+  if (region) {
+    // Unlike a plain screenshot, an unclipped fallback here would pass the whole
+    // page off as the region, so fail instead.
+    if (!view) throw new Error("could not read the viewport size, so the region cannot be captured");
+    const x0 = Math.max(0, region[0]);
+    const y0 = Math.max(0, region[1]);
+    const width = Math.min(view.width, region[2]) - x0;
+    const height = Math.min(view.height, region[3]) - y0;
+    if (!(width >= 1 && height >= 1)) {
+      throw new Error(`region [${region.join(", ")}] is empty or outside the ${view.width}x${view.height} viewport`);
+    }
+    zoom = Math.max(1, Math.min(MAX_SCREENSHOT_WIDTH / width, MAX_SCREENSHOT_HEIGHT / height));
+    view = { x: view.x + x0, y: view.y + y0, width, height };
+  }
+  const clip = view && {
+    x: view.x * pageZoom,
+    y: view.y * pageZoom,
+    width: view.width * pageZoom,
+    height: view.height * pageZoom,
+    scale: zoom / dpr
+  };
 
   const shot = async (quality) => {
     const params = { format: "jpeg", quality, optimizeForSpeed: true, captureBeyondViewport: false };
@@ -710,7 +742,7 @@ async function takeScreenshot(tabId) {
   // this image is trusting every one of those.
   dbg(
     "cdp",
-    `screenshot ${clip ? `${clip.width}x${clip.height} CSS px at page (${Math.round(clip.x)},${Math.round(clip.y)}), dpr ${Math.round((1 / clip.scale) * 100) / 100}, clip scale ${Math.round(clip.scale * 1000) / 1000}` : "NO CLIP — image is in device pixels, not CSS pixels"}` +
+    `screenshot ${view ? `${view.width}x${view.height} CSS px at page (${Math.round(view.x)},${Math.round(view.y)}), dpr ${Math.round(dpr * 100) / 100}, page zoom ${Math.round(pageZoom * 100) / 100}, enlarged ${Math.round(zoom * 100) / 100}x` : "NO CLIP — image is in device pixels, not CSS pixels"}` +
       ` -> ${Math.round((base64.length * 3) / 4 / 1024)}KB${base64.length > 350000 ? " (after quality retry)" : ""}`,
     { tab: tabId }
   );
@@ -723,7 +755,7 @@ async function takeScreenshot(tabId) {
     screenshotStore.delete(keys.shift());
   }
 
-  return { base64, imageId };
+  return { base64, imageId, zoom };
 }
 
 // Write a captured base64 screenshot to disk via the native host and resolve
@@ -1757,24 +1789,22 @@ const toolHandlers = {
         if (!args.region || args.region.length !== 4) {
           return { content: [{ type: "text", text: "region [x0, y0, x1, y1] is required for zoom" }] };
         }
-        // Capture full screenshot then crop region
-        const { base64: fullBase64 } = await takeScreenshot(tabId);
+        const { base64: regionBase64, zoom } = await takeScreenshot(tabId, args.region);
         // save_to_disk: write the captured image to disk and report the path.
         // Best-effort — never fails the zoom.
         let zoomSaveNote = "";
         if (args.save_to_disk) {
           try {
-            const path = await writeScreenshotToDisk(fullBase64);
+            const path = await writeScreenshotToDisk(regionBase64);
             zoomSaveNote = `\nSaved to disk: ${path}`;
           } catch (e) {
             zoomSaveNote = `\n(Unable to save to disk: ${e.message})`;
           }
         }
-        // Return the full screenshot with region info — client can crop
         return {
           content: [
-            { type: "text", text: `Zoom region: [${args.region.join(", ")}]${zoomSaveNote}` },
-            { type: "image", data: fullBase64, mimeType: "image/jpeg" },
+            { type: "text", text: `Zoom region: [${args.region.join(", ")}], enlarged ${Math.round(zoom * 100) / 100}x. Take click coordinates from a full screenshot, not from this image.${zoomSaveNote}` },
+            { type: "image", data: regionBase64, mimeType: "image/jpeg" },
           ],
         };
       }

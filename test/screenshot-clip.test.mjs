@@ -16,6 +16,7 @@ const ok = (c, m) => { console.log((c ? "  PASS " : "  FAIL ") + m); if (!c) fai
 let page = null;          // the fake window the expression runs against
 let evaluateThrows = false;
 let bigFirstShot = false;
+let pageZoom = 1;         // browser zoom (Ctrl +/-)
 const shots = [];
 
 const cdp = async (tabId, method, params) => {
@@ -34,7 +35,7 @@ const cdp = async (tabId, method, params) => {
 
 const takeScreenshot = compile(
   "",
-  { ensureAttached: async () => {}, cdp, dbg: () => {}, screenshotStore: new Map() },
+  { ensureAttached: async () => {}, cdp, dbg: () => {}, screenshotStore: new Map(), chrome: { tabs: { getZoom: async () => pageZoom } } },
   `(${extractFunction("takeScreenshot")})`
 );
 
@@ -73,6 +74,16 @@ console.log("== horizontal and fractional offsets ==");
 {
   const clip = await clipFor(viewportAt(340, 1234.5));
   ok(clip.x === 340 && clip.y === 1234.5, `both axes, fractional kept: (${clip.x},${clip.y})`);
+}
+
+console.log("== browser zoom: the clip is in DIPs, the page reports CSS pixels ==");
+{
+  pageZoom = 1.25;
+  const clip = await clipFor(viewportAt(0, 800, { innerWidth: 1600, innerHeight: 1000, devicePixelRatio: 1.25 }));
+  pageZoom = 1;
+  ok(clip.width === 2000 && clip.height === 1250, `125% zoom: the whole viewport is covered (${clip.width}x${clip.height})`);
+  ok(clip.y === 1000, `125% zoom: scroll offset converted too (${clip.y})`);
+  ok(clip.width * clip.scale === 1600, "125% zoom: one image pixel is still one CSS pixel");
 }
 
 console.log("== the visual viewport wins over the layout scroll ==");
