@@ -131,6 +131,39 @@ const ensureSrc = extractFunction("ensureAttached");
 ok(/Page\.enable/.test(ensureSrc), "attach enables the Page domain (required to receive dialog events)");
 ok(/withTimeout\(chrome\.debugger\.sendCommand\(\{ tabId \}, "Page\.enable"/.test(ensureSrc), "Page.enable is bounded so a pre-existing dialog cannot hang attach");
 
+console.log("== content-script tools and navigate report dialogs too ==");
+{
+  let send, injected = 0;
+  const chrome = {
+    tabs: { sendMessage: (...a) => send(...a) },
+    scripting: { executeScript: async () => { injected++; } },
+  };
+  const sendContentMessage = new Function("chrome", "failIfDialogOpen", "raceDialog",
+    `return ${extractFunction("sendContentMessage")}`)(chrome, failIfDialogOpen, raceDialog);
+
+  reset();
+  let sent = 0;
+  send = async () => { sent++; return { result: "text" }; };
+  ok((await sendContentMessage(7, {})).result === "text", "no dialog: the reply passes through");
+  noteDialogOpened(7, { type: "alert", message: "blocked" });
+  sent = 0;
+  let e = await rejects(sendContentMessage(7, {}));
+  ok(e && e.message.includes("blocked") && sent === 0, "dialog open: refused without messaging the blocked page");
+
+  reset();
+  send = () => new Promise(() => {});
+  const hanging = rejects(sendContentMessage(7, {}));
+  noteDialogOpened(7, { type: "confirm", message: "from onchange" });
+  e = await hanging;
+  ok(e && e.message.includes("from onchange") && injected === 0, "a dialog opened by the message itself aborts it, without re-injecting");
+
+  reset();
+  let n = 0;
+  send = async () => { if (n++ === 0) throw new Error("no receiver"); return "retried"; };
+  ok((await sendContentMessage(7, {})) === "retried" && injected === 1, "a missing content script is still injected and retried");
+}
+ok(/await raceDialog\(tabId, new Promise/.test(extractMethod("navigate")), "navigate stops waiting for a load that a dialog is blocking");
+
 console.log("== tool definition ==");
 let TOOLS = null;
 try { ({ TOOLS } = await import("../host/tool-definitions.js")); } catch { /* host deps not installed */ }

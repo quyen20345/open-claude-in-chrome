@@ -703,18 +703,23 @@ function parseModifierString(modStr) {
 
 // --- Content script communication ---
 async function sendContentMessage(tabId, message) {
-  try {
-    const response = await chrome.tabs.sendMessage(tabId, message);
-    return response;
-  } catch {
-    // Content script might not be injected yet, try injecting
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ["content.js"],
-    });
-    // Retry
-    return chrome.tabs.sendMessage(tabId, message);
-  }
+  // The content script runs on the page's blocked thread, so it hangs behind a
+  // dialog just like CDP does (and setFormValue can open one).
+  failIfDialogOpen(tabId, "content script");
+  const deliver = async () => {
+    try {
+      return await chrome.tabs.sendMessage(tabId, message);
+    } catch {
+      // Content script might not be injected yet, try injecting
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["content.js"],
+      });
+      // Retry
+      return chrome.tabs.sendMessage(tabId, message);
+    }
+  };
+  return raceDialog(tabId, deliver());
 }
 
 // --- Resolve ref to coordinates ---
@@ -1499,7 +1504,8 @@ const toolHandlers = {
 
     // Wait for page load — short timeout to avoid service worker idle kill
     // If the page takes longer, the caller can use screenshot/wait to check
-    await new Promise((resolve) => {
+    // A beforeunload prompt or an alert during load blocks it: report that at once.
+    await raceDialog(tabId, new Promise((resolve) => {
       const listener = (updatedTabId, info) => {
         if (updatedTabId === tabId && info.status === "complete") {
           chrome.tabs.onUpdated.removeListener(listener);
@@ -1512,7 +1518,7 @@ const toolHandlers = {
         chrome.tabs.onUpdated.removeListener(listener);
         resolve();
       }, 10000);
-    });
+    }));
 
     const tab = await chrome.tabs.get(tabId);
     const tabs = await chrome.tabs.query({ groupId: tabGroupId });
@@ -2668,10 +2674,6 @@ const toolHandlers = {
     };
   },
 
-  // Deliberate, opt-in attention. Nothing else in this extension selects a tab
-  // or raises a window: automation drives background tabs, so the operator is
-  // never yanked around as a side effect. This tool is the ONE way to surface
-  // a tab, and it is the agent's judgement call when that is worth doing.
   async handle_dialog(args) {
     const { tabId, action, promptText } = args;
     if (!(await isInGroup(tabId))) return { content: [{ type: "text", text: `Tab ${tabId} is not in the MCP group.` }] };
@@ -2699,6 +2701,10 @@ const toolHandlers = {
     };
   },
 
+  // Deliberate, opt-in attention. Nothing else in this extension selects a tab
+  // or raises a window: automation drives background tabs, so the operator is
+  // never yanked around as a side effect. This tool is the ONE way to surface
+  // a tab, and it is the agent's judgement call when that is worth doing.
   async set_tab_focus(args) {
     const { tabId, focus_window = false } = args;
     if (!(await isInGroup(tabId))) {
